@@ -1,0 +1,453 @@
+"""
+RARE25 Clustering Analysis
+===========================
+Runs K-Means and Fuzzy C-Means clustering on the RARE25-train-data dataset
+using GastroNet (ViT-S DINO) embeddings.
+
+Labels:
+  - ndbe (0) = Non-dysplastic Barrett's Esophagus
+  - neo  (1) = Neoplasia
+"""
+
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import (
+    confusion_matrix, classification_report,
+    accuracy_score, precision_score, recall_score, f1_score,
+    silhouette_score, adjusted_rand_score, normalized_mutual_info_score,
+)
+import skfuzzy as fuzz
+import torchvision.transforms as T
+from PIL import Image
+import timm
+import os
+import json
+import time
+from pathlib import Path
+
+plt.switch_backend('Agg')
+
+# --- Configuration ---
+DATASET_DIR = "/content/drive/MyDrive/RARE25-train-data (1)"
+MODEL_WEIGHTS = "/content/drive/MyDrive/Copy of VITS_GastroNet-5M_DINOv1.pth"
+OUTPUT_DIR = "/content/drive/MyDrive/output"
+N_CLUSTERS = 2  # ndbe vs neo
+MAX_IMAGES = None  # Set to e.g. 200 for faster testing, None for all
+
+
+def ensure_dirs():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+def load_model(weight_path):
+    """Load GastroNet ViT-Small model."""
+    model = timm.create_model('vit_small_patch16_224', pretrained=False, num_classes=0)
+    state_dict = torch.load(weight_path, map_location='cpu')
+    if 'teacher' in state_dict:
+        state_dict = state_dict['teacher']
+    state_dict = {k.replace("module.", "").replace("backbone.", ""): v for k, v in state_dict.items()}
+    model.load_state_dict(state_dict, strict=False)
+    model.eval()
+    return model
+
+
+def extract_image_embedding(model, image_path, transform):
+    """Extract a single image-level embedding (mean of patch embeddings)."""
+    img = Image.open(image_path).convert('RGB')
+    input_tensor = transform(img).unsqueeze(0)
+    with torch.no_grad():
+        features = model.forward_features(input_tensor)
+        # Remove [CLS] token (index 0), mean-pool over patches
+        patch_embeddings = features[0, 1:, :].numpy()
+    return np.mean(patch_embeddings, axis=0)
+
+
+def collect_labeled_images(dataset_dir, max_images=None):
+    """Walk the RARE25 directory and return (paths, labels).
+
+    Directory structure: center_X/{ndbe,neo}/*.png
+    ndbe -> 0, neo -> 1
+    """
+    valid_ext = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    paths, labels, centers = [], [], []
+    dataset_path = Path(dataset_dir)
+
+    for center_dir in sorted(dataset_path.iterdir()):
+        if not center_dir.is_dir():
+            continue
+        center_name = center_dir.name
+        for class_dir in sorted(center_dir.iterdir()):
+            if not class_dir.is_dir():
+                continue
+            class_name = class_dir.name.lower()
+            if class_name == "ndbe":
+                label = 0
+            elif class_name == "neo":
+                label = 1
+            else:
+                continue
+            for img_path in sorted(class_dir.iterdir()):
+                if img_path.is_file() and img_path.suffix.lower() in valid_ext:
+                    paths.append(str(img_path))
+                    labels.append(label)
+                    centers.append(center_name)
+                    if max_images is not None and len(paths) >= max_images:
+                        return paths, labels, centers
+    return paths, labels, centers
+
+
+def fit_cluster_to_labels(cluster_labels, true_labels):
+    """Map each cluster id to the majority true label within it."""
+    mapping = {}
+    for cid in np.unique(cluster_labels):
+        mask = cluster_labels == cid
+        true_subset = np.array(true_labels)[mask]
+        positives = int(np.sum(true_subset == 1))
+        negatives = int(np.sum(true_subset == 0))
+        mapping[int(cid)] = 1 if positives >= negatives else 0
+    predicted = np.array([mapping[int(c)] for c in cluster_labels], dtype=int)
+    return predicted, mapping
+
+
+def save_confusion_matrix(true_labels, predicted_labels, title, filename):
+    cm = confusion_matrix(true_labels, predicted_labels, labels=[0, 1])
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(cm, cmap="Blues")
+    ax.set_title(title, color="white", fontsize=13)
+    ax.set_xlabel("Predicted label", color="white")
+    ax.set_ylabel("True label", color="white")
+    ax.set_xticks([0, 1])
+    ax.set_yticks([0, 1])
+    ax.set_xticklabels(["NDBE", "NEO"], color="white")
+    ax.set_yticklabels(["NDBE", "NEO"], color="white")
+    for i in range(2):
+        for j in range(2):
+            ax.text(j, i, int(cm[i, j]), ha="center", va="center",
+                    color="black" if cm[i, j] > cm.max()/2 else "black", fontsize=14, fontweight='bold')
+    fig.colorbar(im, ax=ax)
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    plt.tight_layout()
+    plt.savefig(filename, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+
+def run_analysis():
+    ensure_dirs()
+
+    # 1. Load model
+    print("=" * 60)
+    print("RARE25 CLUSTERING ANALYSIS")
+    print("=" * 60)
+    print(f"\nLoading GastroNet model from: {MODEL_WEIGHTS}")
+    model = load_model(MODEL_WEIGHTS)
+
+    transform = T.Compose([
+        T.Resize((224, 224)),
+        T.ToTensor(),
+        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+
+    # 2. Collect images
+    print(f"\nScanning dataset: {DATASET_DIR}")
+    paths, true_labels, centers = collect_labeled_images(DATASET_DIR, max_images=MAX_IMAGES)
+    true_labels = np.array(true_labels, dtype=int)
+    print(f"Total images: {len(paths)}")
+    print(f"  NDBE (0): {int(np.sum(true_labels == 0))}")
+    print(f"  NEO  (1): {int(np.sum(true_labels == 1))}")
+    print(f"  Centers:  {dict(zip(*np.unique(centers, return_counts=True)))}")
+
+    # 3. Extract embeddings
+    print("\nExtracting embeddings...")
+    t0 = time.time()
+    embeddings = []
+    for idx, p in enumerate(paths):
+        emb = extract_image_embedding(model, p, transform)
+        embeddings.append(emb)
+        if (idx + 1) % 100 == 0 or idx == len(paths) - 1:
+            print(f"  [{idx + 1}/{len(paths)}]")
+    embeddings = np.array(embeddings, dtype=np.float32)
+    embed_time = time.time() - t0
+    print(f"Embedding extraction: {embed_time:.1f}s  |  Shape: {embeddings.shape}")
+
+    # 4. PCA for visualization
+    pca = PCA(n_components=2)
+    reduced = pca.fit_transform(embeddings)
+
+    # ===== K-MEANS =====
+    print("\n--- K-Means Clustering ---")
+    t0 = time.time()
+    kmeans = KMeans(n_clusters=N_CLUSTERS, random_state=42, n_init=10)
+    km_labels = kmeans.fit_predict(embeddings)
+    km_time = time.time() - t0
+    km_pred, km_mapping = fit_cluster_to_labels(km_labels, true_labels)
+
+    km_acc = accuracy_score(true_labels, km_pred)
+    km_prec = precision_score(true_labels, km_pred, zero_division=0)
+    km_rec = recall_score(true_labels, km_pred, zero_division=0)
+    km_f1 = f1_score(true_labels, km_pred, zero_division=0)
+    km_sil = silhouette_score(embeddings, km_labels)
+    km_ari = adjusted_rand_score(true_labels, km_labels)
+    km_nmi = normalized_mutual_info_score(true_labels, km_labels)
+
+    print(f"  Time:       {km_time:.2f}s")
+    print(f"  Accuracy:   {km_acc:.4f}")
+    print(f"  Precision:  {km_prec:.4f}")
+    print(f"  Recall:     {km_rec:.4f}")
+    print(f"  F1 Score:   {km_f1:.4f}")
+    print(f"  Silhouette: {km_sil:.4f}")
+    print(f"  ARI:        {km_ari:.4f}")
+    print(f"  NMI:        {km_nmi:.4f}")
+    print(f"  Mapping:    {km_mapping}")
+    print(f"\n  Classification Report (K-Means):")
+    km_report = classification_report(true_labels, km_pred, labels=[0, 1],
+                                      target_names=["NDBE", "NEO"], zero_division=0)
+    print(km_report)
+
+    # ===== FUZZY C-MEANS =====
+    print("--- Fuzzy C-Means Clustering ---")
+    t0 = time.time()
+    cntr, u, u0, d, jm, p, fpc = fuzz.cluster.cmeans(
+        embeddings.T, c=N_CLUSTERS, m=2.0, error=0.005, maxiter=1000, init=None
+    )
+    fcm_labels = np.argmax(u, axis=0)
+    fcm_time = time.time() - t0
+    fcm_pred, fcm_mapping = fit_cluster_to_labels(fcm_labels, true_labels)
+
+    fcm_acc = accuracy_score(true_labels, fcm_pred)
+    fcm_prec = precision_score(true_labels, fcm_pred, zero_division=0)
+    fcm_rec = recall_score(true_labels, fcm_pred, zero_division=0)
+    fcm_f1 = f1_score(true_labels, fcm_pred, zero_division=0)
+    fcm_sil = silhouette_score(embeddings, fcm_labels)
+    fcm_ari = adjusted_rand_score(true_labels, fcm_labels)
+    fcm_nmi = normalized_mutual_info_score(true_labels, fcm_labels)
+
+    print(f"  Time:       {fcm_time:.2f}s")
+    print(f"  FPC:        {fpc:.4f}")
+    print(f"  Accuracy:   {fcm_acc:.4f}")
+    print(f"  Precision:  {fcm_prec:.4f}")
+    print(f"  Recall:     {fcm_rec:.4f}")
+    print(f"  F1 Score:   {fcm_f1:.4f}")
+    print(f"  Silhouette: {fcm_sil:.4f}")
+    print(f"  ARI:        {fcm_ari:.4f}")
+    print(f"  NMI:        {fcm_nmi:.4f}")
+    print(f"  Mapping:    {fcm_mapping}")
+    print(f"\n  Classification Report (Fuzzy C-Means):")
+    fcm_report = classification_report(true_labels, fcm_pred, labels=[0, 1],
+                                       target_names=["NDBE", "NEO"], zero_division=0)
+    print(fcm_report)
+
+    # ===== SAVE PLOTS =====
+    colors_km = ['#14b8a6', '#f97316']
+    colors_fcm = ['#06b6d4', '#ec4899']
+
+    # 1) K-Means PCA scatter
+    fig, ax = plt.subplots(figsize=(10, 7))
+    for i, name in enumerate(["NDBE cluster", "NEO cluster"]):
+        mask = km_labels == i
+        ax.scatter(reduced[mask, 0], reduced[mask, 1], c=colors_km[i],
+                   label=f'Cluster {i}', alpha=0.7, edgecolors='w', linewidth=0.3, s=20)
+    ax.set_title("K-Means Clustering (PCA projection)", color="white", fontsize=14)
+    ax.set_xlabel("PC1", color="white")
+    ax.set_ylabel("PC2", color="white")
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    ax.tick_params(colors='white')
+    ax.legend(facecolor='#1e293b', edgecolor='white', labelcolor='white')
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "kmeans_pca.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # 2) FCM PCA scatter with membership transparency
+    fig, ax = plt.subplots(figsize=(10, 7))
+    for i in range(N_CLUSTERS):
+        mask = fcm_labels == i
+        alphas = u[i, mask]
+        ax.scatter(reduced[mask, 0], reduced[mask, 1], c=colors_fcm[i],
+                   label=f'Cluster {i}', alpha=alphas, edgecolors='w', linewidth=0.3, s=20)
+    ax.set_title("Fuzzy C-Means Clustering (PCA, membership fade)", color="white", fontsize=14)
+    ax.set_xlabel("PC1", color="white")
+    ax.set_ylabel("PC2", color="white")
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    ax.tick_params(colors='white')
+    ax.legend(facecolor='#1e293b', edgecolor='white', labelcolor='white')
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "fcm_pca.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # 3) Ground-truth PCA scatter
+    fig, ax = plt.subplots(figsize=(10, 7))
+    for lbl, name, color in [(0, "NDBE", '#22d3ee'), (1, "NEO", '#f43f5e')]:
+        mask = true_labels == lbl
+        ax.scatter(reduced[mask, 0], reduced[mask, 1], c=color,
+                   label=name, alpha=0.7, edgecolors='w', linewidth=0.3, s=20)
+    ax.set_title("Ground Truth Labels (PCA projection)", color="white", fontsize=14)
+    ax.set_xlabel("PC1", color="white")
+    ax.set_ylabel("PC2", color="white")
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    ax.tick_params(colors='white')
+    ax.legend(facecolor='#1e293b', edgecolor='white', labelcolor='white')
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "ground_truth_pca.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # 4) Side-by-side comparison
+    fig, axes = plt.subplots(1, 3, figsize=(22, 7))
+    fig.patch.set_facecolor('#0f172a')
+    for ax_i, (labels_i, title_i, cols_i) in enumerate([
+        (km_labels, "K-Means Clusters", colors_km),
+        (fcm_labels, "Fuzzy C-Means Clusters", colors_fcm),
+        (true_labels, "Ground Truth", ['#22d3ee', '#f43f5e']),
+    ]):
+        ax = axes[ax_i]
+        for i in range(N_CLUSTERS):
+            mask = labels_i == i
+            lbl = ["NDBE", "NEO"][i] if ax_i == 2 else f"Cluster {i}"
+            ax.scatter(reduced[mask, 0], reduced[mask, 1], c=cols_i[i],
+                       label=lbl, alpha=0.7, edgecolors='w', linewidth=0.3, s=15)
+        ax.set_title(title_i, color="white", fontsize=13)
+        ax.set_facecolor('#1e293b')
+        ax.tick_params(colors='white')
+        ax.legend(facecolor='#0f172a', edgecolor='white', labelcolor='white', fontsize=9)
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "comparison_3panel.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # 5) Confusion matrices
+    save_confusion_matrix(true_labels, km_pred, "K-Means Confusion Matrix",
+                          os.path.join(OUTPUT_DIR, "kmeans_confusion_matrix.png"))
+    save_confusion_matrix(true_labels, fcm_pred, "Fuzzy C-Means Confusion Matrix",
+                          os.path.join(OUTPUT_DIR, "fcm_confusion_matrix.png"))
+
+    # 6) Metrics bar chart comparison
+    metric_names = ["Accuracy", "Precision", "Recall", "F1", "Silhouette", "ARI", "NMI"]
+    km_vals = [km_acc, km_prec, km_rec, km_f1, km_sil, km_ari, km_nmi]
+    fcm_vals = [fcm_acc, fcm_prec, fcm_rec, fcm_f1, fcm_sil, fcm_ari, fcm_nmi]
+
+    x = np.arange(len(metric_names))
+    width = 0.35
+    fig, ax = plt.subplots(figsize=(12, 6))
+    bars1 = ax.bar(x - width/2, km_vals, width, label='K-Means', color='#14b8a6')
+    bars2 = ax.bar(x + width/2, fcm_vals, width, label='Fuzzy C-Means', color='#ec4899')
+    ax.set_ylabel('Score', color='white')
+    ax.set_title('K-Means vs Fuzzy C-Means: Metric Comparison', color='white', fontsize=14)
+    ax.set_xticks(x)
+    ax.set_xticklabels(metric_names, color='white')
+    ax.legend(facecolor='#1e293b', edgecolor='white', labelcolor='white')
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    ax.tick_params(colors='white')
+    ax.spines['bottom'].set_color('white')
+    ax.spines['left'].set_color('white')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    for bar in bars1:
+        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
+                f'{bar.get_height():.3f}', ha='center', va='bottom', color='white', fontsize=8)
+    for bar in bars2:
+        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
+                f'{bar.get_height():.3f}', ha='center', va='bottom', color='white', fontsize=8)
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "metrics_comparison.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # 7) FCM membership distribution
+    fig, ax = plt.subplots(figsize=(10, 6))
+    max_membership = np.max(u, axis=0)
+    ax.hist(max_membership, bins=50, color='#8b5cf6', edgecolor='white', linewidth=0.5)
+    ax.set_title("FCM: Max Membership Probability Distribution", color="white", fontsize=14)
+    ax.set_xlabel("Max membership probability", color="white")
+    ax.set_ylabel("Count", color="white")
+    ax.set_facecolor('#0f172a')
+    fig.patch.set_facecolor('#0f172a')
+    ax.tick_params(colors='white')
+    ax.spines['bottom'].set_color('white')
+    ax.spines['left'].set_color('white')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "fcm_membership_distribution.png"), dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+    # ===== SAVE JSON RESULTS =====
+    results = {
+        "dataset": {
+            "path": DATASET_DIR,
+            "total_images": len(paths),
+            "ndbe_count": int(np.sum(true_labels == 0)),
+            "neo_count": int(np.sum(true_labels == 1)),
+            "embedding_dim": int(embeddings.shape[1]),
+            "embedding_time_s": round(embed_time, 2),
+        },
+        "kmeans": {
+            "time_s": round(km_time, 2),
+            "accuracy": round(km_acc, 4),
+            "precision": round(km_prec, 4),
+            "recall": round(km_rec, 4),
+            "f1": round(km_f1, 4),
+            "silhouette": round(km_sil, 4),
+            "ari": round(km_ari, 4),
+            "nmi": round(km_nmi, 4),
+            "cluster_label_mapping": km_mapping,
+            "cluster_sizes": {str(k): int(v) for k, v in zip(*np.unique(km_labels, return_counts=True))},
+        },
+        "fcm": {
+            "time_s": round(fcm_time, 2),
+            "fpc": round(float(fpc), 4),
+            "accuracy": round(fcm_acc, 4),
+            "precision": round(fcm_prec, 4),
+            "recall": round(fcm_rec, 4),
+            "f1": round(fcm_f1, 4),
+            "silhouette": round(fcm_sil, 4),
+            "ari": round(fcm_ari, 4),
+            "nmi": round(fcm_nmi, 4),
+            "cluster_label_mapping": fcm_mapping,
+            "cluster_sizes": {str(k): int(v) for k, v in zip(*np.unique(fcm_labels, return_counts=True))},
+            "mean_max_membership": round(float(np.mean(max_membership)), 4),
+        },
+    }
+
+    results_path = os.path.join(OUTPUT_DIR, "clustering_results.json")
+    with open(results_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+    # Save classification reports
+    with open(os.path.join(OUTPUT_DIR, "kmeans_classification_report.txt"), "w") as f:
+        f.write("K-Means Classification Report\n")
+        f.write("=" * 50 + "\n")
+        f.write(km_report)
+
+    with open(os.path.join(OUTPUT_DIR, "fcm_classification_report.txt"), "w") as f:
+        f.write("Fuzzy C-Means Classification Report\n")
+        f.write("=" * 50 + "\n")
+        f.write(fcm_report)
+
+    print("=" * 60)
+    print("RESULTS SUMMARY")
+    print("=" * 60)
+    print(f"\n{'Metric':<20} {'K-Means':>12} {'Fuzzy C-Means':>15}")
+    print("-" * 50)
+    for name, kv, fv in zip(metric_names, km_vals, fcm_vals):
+        print(f"{name:<20} {kv:>12.4f} {fv:>15.4f}")
+    print("-" * 50)
+    print(f"\nAll outputs saved to: {OUTPUT_DIR}")
+    print(f"  - clustering_results.json")
+    print(f"  - kmeans_pca.png")
+    print(f"  - fcm_pca.png")
+    print(f"  - ground_truth_pca.png")
+    print(f"  - comparison_3panel.png")
+    print(f"  - kmeans_confusion_matrix.png")
+    print(f"  - fcm_confusion_matrix.png")
+    print(f"  - metrics_comparison.png")
+    print(f"  - fcm_membership_distribution.png")
+    print(f"  - kmeans_classification_report.txt")
+    print(f"  - fcm_classification_report.txt")
+
+
+if __name__ == "__main__":
+    run_analysis()
