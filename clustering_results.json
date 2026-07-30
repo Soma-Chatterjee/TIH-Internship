@@ -1,0 +1,16 @@
+{
+  "dataset": {
+    "path": "/content/drive/MyDrive/RARE25-train-data",
+    "total_images": 3095,
+    "ndbe_count": 2937,
+    "neo_count": 158,
+    "embedding_dim": 384,
+    "embedding_time_s": 1299.34
+  },
+  "kmeans": {
+    "time_s": 1.18,
+    "accuracy": 0.9489,
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "silhouette": 
